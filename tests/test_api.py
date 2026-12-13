@@ -502,6 +502,37 @@ class TestConnectionReliability:
         assert api._last_full_fetch is None
         assert api._active_operations == 0
 
+    async def test_command_interleaves_with_dump(self, api):
+        """A command must not wait for the whole dump: the send lock is released between slots."""
+        client = _mock_client()
+        client.is_connected = True
+        api._client = client
+        writes: list[str] = []
+
+        async def _write(*args, **kwargs):
+            data = kwargs.get("data", args[1] if len(args) > 1 else None)
+            writes.append(bytes(data).decode())
+
+        client.write_gatt_char = AsyncMock(side_effect=_write)
+
+        with patch("custom_components.hatch_rest.api._NAME_GRACE", 0), patch.object(
+            _SlotFetch, "wait", new_callable=AsyncMock, return_value=True
+        ):
+            dump = asyncio.create_task(api._fetch_favorites(client))
+            await asyncio.sleep(0)
+            await asyncio.wait_for(api._send_command("SI01"), timeout=1)
+            await dump
+        assert "SI01" in writes
+        # Command landed before the dump finished all 6 slots
+        assert writes.index("SI01") < writes.index("PGB06")
+
+    async def test_dump_aborts_if_connection_replaced(self, api):
+        client = _mock_client()
+        api._client = MagicMock()  # a different client is now current
+        with pytest.raises(BleakError):
+            await api._fetch_favorites(client)
+        assert api._pgb_fetch is None
+
     def test_favorite_name_routed_to_favorites_not_schedules(self, api):
         api._pgb_fetch = _SlotFetch(3)
         api._parse_config_data(bytearray(b"\x07\x00Bedtime"))

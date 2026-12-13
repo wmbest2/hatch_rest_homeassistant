@@ -195,30 +195,50 @@ class PyHatchBabyRestAsync:
             task.cancel()
 
     async def _fetch_favorites(self, client: BleakClientWithServiceCache) -> None:
-        """Fetch all 6 favorite slots, waiting for each PGB notification before continuing."""
+        """Fetch all favorites slots, waiting for each PGB notification before continuing.
+
+        The send lock is held per slot (not for the whole sweep) so user commands
+        can interleave between slots instead of waiting for the full dump.
+        """
         for slot in range(1, 7):
-            self._pgb_fetch = _SlotFetch(slot)
-            cmd = f"PGB{slot:02X}"
-            _LOGGER.debug("Requesting %s", cmd)
-            await client.write_gatt_char(CHAR_TX, bytearray(cmd, "utf-8"), response=False)
-            if not await self._pgb_fetch.wait():
-                _LOGGER.warning("Timeout waiting for %s response", cmd)
-            else:
-                await asyncio.sleep(_NAME_GRACE)  # let a trailing name packet land on this slot
-        self._pgb_fetch = None
+            async with self._send_lock:
+                if self._client is not client:
+                    raise BleakError("Connection changed during dump")
+                self._pgb_fetch = _SlotFetch(slot)
+                fetch = self._pgb_fetch
+                cmd = f"PGB{slot:02X}"
+                _LOGGER.debug("Requesting %s", cmd)
+                try:
+                    await client.write_gatt_char(CHAR_TX, bytearray(cmd, "utf-8"), response=False)
+                    if not await fetch.wait():
+                        _LOGGER.warning("Timeout waiting for %s response", cmd)
+                    else:
+                        await asyncio.sleep(_NAME_GRACE)  # let a trailing name packet land on this slot
+                finally:
+                    self._pgb_fetch = None
 
     async def _fetch_schedules(self, client: BleakClientWithServiceCache) -> None:
-        """Fetch all 10 schedule slots, waiting for each EGB notification before continuing."""
+        """Fetch all schedules slots, waiting for each EGB notification before continuing.
+
+        The send lock is held per slot (not for the whole sweep) so user commands
+        can interleave between slots instead of waiting for the full dump.
+        """
         for slot in range(1, 11):
-            self._egb_fetch = _SlotFetch(slot)
-            cmd = f"EGB{slot:02X}"
-            _LOGGER.debug("Requesting %s", cmd)
-            await client.write_gatt_char(CHAR_TX, bytearray(cmd, "utf-8"), response=False)
-            if not await self._egb_fetch.wait():
-                _LOGGER.warning("Timeout waiting for %s response", cmd)
-            else:
-                await asyncio.sleep(_NAME_GRACE)  # let a trailing name packet land on this slot
-        self._egb_fetch = None
+            async with self._send_lock:
+                if self._client is not client:
+                    raise BleakError("Connection changed during dump")
+                self._egb_fetch = _SlotFetch(slot)
+                fetch = self._egb_fetch
+                cmd = f"EGB{slot:02X}"
+                _LOGGER.debug("Requesting %s", cmd)
+                try:
+                    await client.write_gatt_char(CHAR_TX, bytearray(cmd, "utf-8"), response=False)
+                    if not await fetch.wait():
+                        _LOGGER.warning("Timeout waiting for %s response", cmd)
+                    else:
+                        await asyncio.sleep(_NAME_GRACE)  # let a trailing name packet land on this slot
+                finally:
+                    self._egb_fetch = None
 
     async def _client_connect(self) -> None:
         """Connect to the device. Raises on failure."""
@@ -306,13 +326,13 @@ class PyHatchBabyRestAsync:
     async def _run_dump(self) -> None:
         """Fetch favorites and schedules. Failures are non-fatal."""
         try:
-            async with self._send_lock:
-                async with self._active_operation() as client:
-                    _LOGGER.debug("Fetching favorites and schedules")
-                    # Updated in-place (never cleared) so toggles can read the cache.
-                    await self._fetch_favorites(client)
-                    await self._fetch_schedules(client)
-                    self._last_full_fetch = monotonic()
+            # The send lock is taken per slot inside the fetchers, so commands interleave.
+            async with self._active_operation() as client:
+                _LOGGER.debug("Fetching favorites and schedules")
+                # Updated in-place (never cleared) so toggles can read the cache.
+                await self._fetch_favorites(client)
+                await self._fetch_schedules(client)
+                self._last_full_fetch = monotonic()
         except asyncio.CancelledError:
             raise
         except Exception as err:  # noqa: BLE001
