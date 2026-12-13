@@ -27,6 +27,9 @@ from .const import CHAR_FEEDBACK, CHAR_LIST, CHAR_TX, PyHatchBabyRestSound
 
 _LOGGER = logging.getLogger(__name__)
 
+# Seconds to keep a slot fetch current after its config block, in case the 0x07 name follows it.
+_NAME_GRACE = 0.2
+
 
 class _SlotFetch:
     """Pairs a slot index with an asyncio.Event so the fetch loop can await the notification."""
@@ -200,6 +203,8 @@ class PyHatchBabyRestAsync:
             await client.write_gatt_char(CHAR_TX, bytearray(cmd, "utf-8"), response=False)
             if not await self._pgb_fetch.wait():
                 _LOGGER.warning("Timeout waiting for %s response", cmd)
+            else:
+                await asyncio.sleep(_NAME_GRACE)  # let a trailing name packet land on this slot
         self._pgb_fetch = None
 
     async def _fetch_schedules(self, client: BleakClientWithServiceCache) -> None:
@@ -211,6 +216,8 @@ class PyHatchBabyRestAsync:
             await client.write_gatt_char(CHAR_TX, bytearray(cmd, "utf-8"), response=False)
             if not await self._egb_fetch.wait():
                 _LOGGER.warning("Timeout waiting for %s response", cmd)
+            else:
+                await asyncio.sleep(_NAME_GRACE)  # let a trailing name packet land on this slot
         self._egb_fetch = None
 
     async def _client_connect(self) -> None:
@@ -611,6 +618,8 @@ class PyHatchBabyRestAsync:
                         target, slot, kind = self.schedules, self._egb_fetch.slot, "Schedule"
                     elif self._pgb_fetch is not None:
                         target, slot, kind = self.favorites, self._pgb_fetch.slot, "Favorite"
+                    elif self._pending_pgb_slots:
+                        target, slot, kind = self.favorites, self._pending_pgb_slots[0], "Favorite"
                     elif self._last_index_seen is None:
                         target, slot, kind = None, None, "Pending"
                     else:

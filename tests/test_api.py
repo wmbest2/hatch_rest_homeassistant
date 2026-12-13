@@ -289,23 +289,21 @@ class TestPyHatchBabyRestAsync:
                 new_callable=AsyncMock,
                 return_value=mock_client,
             ):
-                if True:
-                  if True:
-                    # Scenario 1: Full fetch (last_full_fetch is None)
-                    api._last_full_fetch = None
-                    await api._client_connect()
-                    mock_client.write_gatt_char.assert_any_call(
-                        CHAR_TX, bytearray(b"ST20260420100000U"), response=False
-                    )
+                # Scenario 1: Full fetch (last_full_fetch is None)
+                api._last_full_fetch = None
+                await api._client_connect()
+                mock_client.write_gatt_char.assert_any_call(
+                    CHAR_TX, bytearray(b"ST20260420100000U"), response=False
+                )
 
-                    # Scenario 2: Recent fetch (sync should still happen)
-                    mock_client.write_gatt_char.reset_mock()
-                    api._client = None # Reset to trigger connect
-                    api._last_full_fetch = monotonic()
-                    await api._client_connect()
-                    mock_client.write_gatt_char.assert_any_call(
-                        CHAR_TX, bytearray(b"ST20260420100000U"), response=False
-                    )
+                # Scenario 2: Recent fetch (sync should still happen)
+                mock_client.write_gatt_char.reset_mock()
+                api._client = None # Reset to trigger connect
+                api._last_full_fetch = monotonic()
+                await api._client_connect()
+                mock_client.write_gatt_char.assert_any_call(
+                    CHAR_TX, bytearray(b"ST20260420100000U"), response=False
+                )
 
     def test_active_operations_starts_at_zero(self, api: PyHatchBabyRestAsync):
         """Test active operations counter initializes to zero."""
@@ -515,3 +513,28 @@ class TestConnectionReliability:
         api._parse_config_data(bytearray(b"\x07\x00Weekday"))
         assert api.schedules[4]["name"] == "Weekday"
         assert 4 not in api.favorites
+
+
+class TestNameRoutingOrdering:
+    """Probe: name notification arriving AFTER its config block (order unspecified in PROTOCOL.md)."""
+
+    @pytest.fixture
+    def api(self, mock_ble_device: BLEDevice):
+        return PyHatchBabyRestAsync(mock_ble_device)
+
+    def test_late_favorite_name_lands_on_same_slot_within_grace(self, api):
+        """Fetch stays current for a grace period after the block, so a trailing name hits the same slot."""
+        api._pgb_fetch = _SlotFetch(1)
+        api._parse_config_data(bytearray(b"\x01" + bytes(14)))  # PGB01 block completes slot 1
+        api._parse_config_data(bytearray(b"\x07\x00Bedtime"))  # loop still in grace sleep
+        assert api.favorites[1]["name"] == "Bedtime"
+        assert api.favorites.get(2, {}).get("name") is None
+
+    def test_name_for_user_requested_pgb_goes_to_requested_slot(self, api):
+        """Name with no fetch in flight but a pending PGB slot (user-requested) shouldn't hit the active favorite."""
+        api.active_favorite = 1
+        api._last_index_seen = 1
+        api._pending_pgb_slots.append(5)
+        api._parse_config_data(bytearray(b"\x07\x00Lullaby"))
+        assert api.favorites.get(1, {}).get("name") != "Lullaby"
+        assert api.favorites[5]["name"] == "Lullaby"

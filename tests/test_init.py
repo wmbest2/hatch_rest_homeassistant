@@ -159,3 +159,72 @@ class TestOptionsUpdateListener:
             await options_update_listener(hass, mock_entry)
 
         mock_reload.assert_called_once_with("test_entry")
+
+
+class TestUnloadCleanup:
+    """Unload must leave no open connection and no live timers."""
+
+    @pytest.mark.asyncio
+    async def test_unload_callbacks_disconnect_and_cancel_timers(
+        self, hass: HomeAssistant
+    ):
+        from custom_components.hatch_rest.api import PyHatchBabyRestAsync
+
+        ble_device = MagicMock()
+        ble_device.address = "AA:BB:CC:DD:EE:FF"
+        ble_device.name = "Hatch Rest"
+
+        client = MagicMock()
+        client.is_connected = True
+        client.start_notify = AsyncMock()
+        client.write_gatt_char = AsyncMock()
+        client.read_gatt_char = AsyncMock(return_value=bytearray(20))
+        client.disconnect = AsyncMock()
+
+        entry = MagicMock(spec=ConfigEntry)
+        entry.entry_id = "e"
+        entry.unique_id = "aabbccddeeff"
+        entry.data = {CONF_ADDRESS: "AA:BB:CC:DD:EE:FF"}
+        entry.options = {}
+        unload_cbs = []
+        entry.async_on_unload = lambda cb: unload_cbs.append(cb) or cb
+        entry.add_update_listener = MagicMock(return_value=MagicMock())
+
+        with (
+            patch(
+                "custom_components.hatch_rest.bluetooth.async_ble_device_from_address",
+                return_value=ble_device,
+            ),
+            patch(
+                "custom_components.hatch_rest.coordinator.bluetooth.async_register_callback",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "custom_components.hatch_rest.coordinator.bluetooth.async_track_unavailable",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "custom_components.hatch_rest.api.establish_connection",
+                AsyncMock(return_value=client),
+            ),
+            patch.object(hass.config_entries, "async_forward_entry_setups", AsyncMock()),
+        ):
+            assert await async_setup_entry(hass, entry)
+            api: PyHatchBabyRestAsync = entry.runtime_data.hatch_rest_device
+            api._last_full_fetch = 1e12  # suppress background dump
+            await api._send_command("SI01")
+            assert api._client is client
+            assert api._disconnect_timer is not None
+
+            # Run what HA runs on unload (LIFO)
+            for cb in reversed(unload_cbs):
+                res = cb()
+                if hasattr(res, "__await__"):
+                    await res
+
+        client.disconnect.assert_awaited()
+        assert api._client is None
+        assert api._disconnect_timer is None
+        assert api._dump_task is None
+        assert api._active_operations == 0
+        assert entry.runtime_data._refresh_timer is None
