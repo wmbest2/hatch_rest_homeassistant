@@ -72,7 +72,7 @@ class TestHatchBabyRestUpdateCoordinator:
     async def test_async_update_data_failure_with_cache(
         self, hass: HomeAssistant, mock_hatch_api: AsyncMock
     ):
-        """Test update failure returns cached data when available."""
+        """Test update failure raises UpdateFailed and keeps stale data."""
         with patch(
             "custom_components.hatch_rest.coordinator.bluetooth.async_register_callback",
             return_value=MagicMock(),
@@ -95,11 +95,11 @@ class TestHatchBabyRestUpdateCoordinator:
 
         mock_hatch_api.refresh_data.side_effect = Exception("Connection failed")
 
-        data = await coordinator._async_update_data()
+        with pytest.raises(UpdateFailed):
+            await coordinator._async_update_data()
 
-        # Should return cached data
-        assert data["brightness"] == 50
-        assert data["power"] is False
+        # Stale data is retained; entities become unavailable via last_update_success
+        assert coordinator.data["brightness"] == 50
 
     @pytest.mark.asyncio
     async def test_async_update_data_failure_without_cache(

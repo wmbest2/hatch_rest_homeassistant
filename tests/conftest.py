@@ -128,3 +128,13 @@ def mock_config_entry() -> MockConfigEntry:
         },
         options={},
     )
+
+
+@pytest.fixture(autouse=True)
+def mock_track_unavailable():
+    """Avoid needing a real bluetooth manager for availability tracking."""
+    with patch(
+        "custom_components.hatch_rest.coordinator.bluetooth.async_track_unavailable",
+        return_value=MagicMock(),
+    ):
+        yield

@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta
 import logging
+from time import monotonic
 
 from homeassistant.components import bluetooth
 from homeassistant.core import HomeAssistant, callback
@@ -11,12 +12,18 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
+    UpdateFailed,
 )
 
 from .api import PyHatchBabyRestAsync
 from .const import DOMAIN, PyHatchBabyRestSound
 
 _LOGGER = logging.getLogger(__name__)
+
+# Debounce for the post-advertisement deep refresh, with a cap so a device that
+# advertises continuously can't postpone the refresh forever.
+DEBOUNCE_DELAY = 10
+DEBOUNCE_MAX_DELAY = 60
 
 
 class HatchBabyRestUpdateCoordinator(DataUpdateCoordinator):
@@ -44,6 +51,8 @@ class HatchBabyRestUpdateCoordinator(DataUpdateCoordinator):
 
         self._refresh_timer = None
         self._advertisement_hint: bool = False
+        self._debounce_started: float | None = None
+        self.device_available: bool = True
 
         # Register callback for real-time updates from connections
         self.hatch_rest_device.register_callback(self._handle_api_update)
@@ -56,6 +65,10 @@ class HatchBabyRestUpdateCoordinator(DataUpdateCoordinator):
             {"address": self._address, "connectable": True},
             bluetooth.BluetoothScanningMode.PASSIVE,
         )
+        # Mark the device unavailable when HA stops seeing it
+        self._cancel_unavailable_tracking = bluetooth.async_track_unavailable(
+            self.hass, self._handle_unavailable, self._address, connectable=True
+        )
 
     @callback
     def _handle_advertisement(
@@ -65,10 +78,32 @@ class HatchBabyRestUpdateCoordinator(DataUpdateCoordinator):
     ) -> None:
         """Handle an advertisement from the device."""
         _LOGGER.debug("Received advertisement for %s", service_info.address)
+        if not self.device_available:
+            self.device_available = True
+            self.async_update_listeners()
         # Set a hint flag so we know this change came from an advertisement
         self._advertisement_hint = True
         self.hatch_rest_device.update_from_advertisement(service_info)
         self._advertisement_hint = False
+
+    @callback
+    def _handle_unavailable(self, service_info: bluetooth.BluetoothServiceInfoBleak) -> None:
+        """Handle the device no longer being seen by any adapter/proxy."""
+        _LOGGER.debug("Device %s is no longer present", service_info.address)
+        self.device_available = False
+        self.async_update_listeners()
+
+    async def async_shutdown(self) -> None:
+        """Cancel timers/subscriptions and release the BLE connection."""
+        if self._refresh_timer:
+            self._refresh_timer()
+            self._refresh_timer = None
+        self._debounce_started = None
+        self._cancel_bluetooth_advertisements()
+        self._cancel_unavailable_tracking()
+        self.hatch_rest_device.remove_callback(self._handle_api_update)
+        await super().async_shutdown()
+        await self.hatch_rest_device.async_shutdown()
 
     def _handle_api_update(self) -> None:
         """Handle pushed updates from the API."""
@@ -90,13 +125,20 @@ class HatchBabyRestUpdateCoordinator(DataUpdateCoordinator):
         def _fire(_now):
             self.hass.async_create_task(self._debounced_refresh())
 
-        # 10s debounce to let manual/app changes settle before HA connects
-        self._refresh_timer = async_call_later(self.hass, 10, _fire)
-        _LOGGER.debug("Scheduled debounced deep refresh in 10s")
+        # Debounce to let manual/app changes settle before HA connects, but never
+        # push the refresh out further than DEBOUNCE_MAX_DELAY from the first hint.
+        now = monotonic()
+        if self._debounce_started is None:
+            self._debounce_started = now
+        remaining_cap = DEBOUNCE_MAX_DELAY - (now - self._debounce_started)
+        delay = max(0, min(DEBOUNCE_DELAY, remaining_cap))
+        self._refresh_timer = async_call_later(self.hass, delay, _fire)
+        _LOGGER.debug("Scheduled debounced deep refresh in %.0fs", delay)
 
     async def _debounced_refresh(self) -> None:
         """Perform the debounced refresh."""
         self._refresh_timer = None
+        self._debounce_started = None
         # Don't trigger if we are already communicating with the device
         if self.hatch_rest_device._active_operations > 0:
             _LOGGER.debug("Skipping debounced refresh, device already busy")
@@ -142,10 +184,8 @@ class HatchBabyRestUpdateCoordinator(DataUpdateCoordinator):
         try:
             await self.hatch_rest_device.refresh_data()
         except Exception as e:
-            _LOGGER.warning("_async_update_data failed: %r", e)
-            if self._last_data:
-                return self._last_data
-            from homeassistant.helpers.update_coordinator import UpdateFailed
+            _LOGGER.warning("Hatch Rest update failed: %r", e)
+            # Stale data is kept on self.data; entities go unavailable.
             raise UpdateFailed(f"Device update failed: {e}") from e
         return self.get_current_data()
 
@@ -158,6 +198,11 @@ class HatchBabyRestEntity(CoordinatorEntity[HatchBabyRestUpdateCoordinator]):
         super().__init__(coordinator)
         self._hatch_rest_device = coordinator.hatch_rest_device
         self._attr_unique_id = coordinator.unique_id
+
+    @property
+    def available(self) -> bool:
+        """Unavailable if the device isn't seen or the last refresh failed."""
+        return self.coordinator.device_available and super().available
 
     @property
     def device_info(self) -> DeviceInfo:  # pyright: ignore[reportIncompatibleVariableOverride]

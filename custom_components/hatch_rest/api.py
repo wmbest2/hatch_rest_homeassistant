@@ -16,6 +16,7 @@ import struct
 from time import monotonic
 
 from bleak.backends.device import BLEDevice
+from bleak.exc import BleakError
 from bleak_retry_connector import (
     BleakClientWithServiceCache,
     BleakConnectionError,
@@ -57,10 +58,14 @@ class PyHatchBabyRestAsync:
         self._active_operations: int = 0
 
         # connection synchronization primitizes / state
-        self._connection_cv = asyncio.Condition()
-        self._connecting: bool = False
+        # Serializes connect vs disconnect. Waiters re-check the connection once they
+        # acquire it, so a cancelled/failed connect can never wedge later callers.
+        self._connection_lock = asyncio.Lock()
         self._send_lock = asyncio.Lock()
         self._disconnect_timer: asyncio.TimerHandle | None = None
+        self._disconnect_task: asyncio.Task | None = None
+        self._dump_task: asyncio.Task | None = None
+        self._last_dump_attempt: float | None = None
         self._callbacks: set[Callable[[], None]] = set()
         self._is_notifying: bool = False
 
@@ -151,14 +156,16 @@ class PyHatchBabyRestAsync:
 
     @asynccontextmanager
     async def _active_operation(self):
-        """Context manager that tracks an in-flight operation and schedules disconnect on exit."""
+        """Track an in-flight operation; schedule disconnect on exit.
+
+        Raises if the connection cannot be established. The counter is only
+        incremented once connected, so a failed/cancelled connect never leaks it.
+        """
+        await self._client_connect()
         self._active_operations += 1
         _LOGGER.debug("Active operations: %d", self._active_operations)
-        await self._client_connect()
         try:
             yield self._client
-        except Exception as e:
-            _LOGGER.warning("Operation error: %r", e)
         finally:
             self._active_operations -= 1
             _LOGGER.debug("Active operations: %d", self._active_operations)
@@ -166,12 +173,23 @@ class PyHatchBabyRestAsync:
 
     def _client_disconnected(self, client: BleakClientWithServiceCache) -> None:
         """Callback for when the client disconnects."""
+        if self._client is not None and client is not self._client:
+            # Stale callback from an older/failed client; don't clobber the current one.
+            return
         _LOGGER.debug("API client has successfully disconnected")
         self._client = None
         self._is_notifying = False
         if self._disconnect_timer:
             self._disconnect_timer.cancel()
             self._disconnect_timer = None
+        self._cancel_dump()
+
+    def _cancel_dump(self) -> None:
+        """Cancel a running background dump (unless called from within it)."""
+        task = self._dump_task
+        self._dump_task = None
+        if task and not task.done() and task is not asyncio.current_task():
+            task.cancel()
 
     async def _fetch_favorites(self, client: BleakClientWithServiceCache) -> None:
         """Fetch all 6 favorite slots, waiting for each PGB notification before continuing."""
@@ -196,123 +214,189 @@ class PyHatchBabyRestAsync:
         self._egb_fetch = None
 
     async def _client_connect(self) -> None:
-        """Connect to the device."""
+        """Connect to the device. Raises on failure."""
         if self._disconnect_timer:
             self._disconnect_timer.cancel()
             self._disconnect_timer = None
 
-        async with self._connection_cv:
+        async with self._connection_lock:
             if self._client and self._client.is_connected:
                 return
 
-            if self._connecting:
-                await self._connection_cv.wait()
-                return
+            client: BleakClientWithServiceCache | None = None
+            try:
+                client = await establish_connection(
+                    BleakClientWithServiceCache,
+                    self.device,
+                    self.address,
+                    disconnected_callback=self._client_disconnected,
+                    ble_device_callback=lambda: self.device,
+                )
+                _LOGGER.debug("Client connected: %s", client.is_connected)
 
-            self._connecting = True
+                # Reset per-connection parse state
+                self._last_index_seen = None
+                self._pending_slot = {}
+                self._pgb_fetch = None
+                self._egb_fetch = None
+                self._pending_pgb_slots.clear()
+                self._pending_egb_slots.clear()
 
+                # Subscribe to CONFIG first so we don't miss dump responses
+                await self._start_notify(client, CHAR_LIST)
+                await self._start_notify(client, CHAR_FEEDBACK)
+                self._is_notifying = True
+
+                # GF returns the active favorite index (confirmed via btsnoop)
+                _LOGGER.debug("Requesting active favorite index via 'GF'")
+                self._pending_gf = True
+                await client.write_gatt_char(CHAR_TX, bytearray(b"GF"), response=False)
+
+                # Sync clock on every connection
+                clock_cmd = f"ST{datetime.now().strftime('%Y%m%d%H%M%S')}U"
+                _LOGGER.debug("Syncing clock: %s", clock_cmd)
+                await client.write_gatt_char(
+                    CHAR_TX, bytearray(clock_cmd, "utf-8"), response=False
+                )
+            except BaseException:
+                # Includes cancellation: never leave a half-initialised client open.
+                if client is not None:
+                    try:
+                        await client.disconnect()
+                    except Exception as err:  # noqa: BLE001
+                        _LOGGER.debug("Cleanup disconnect failed: %r", err)
+                self._client = None
+                self._is_notifying = False
+                raise
+
+            self._client = client
+
+    async def _start_notify(self, client: BleakClientWithServiceCache, char: str) -> None:
+        _LOGGER.debug("Subscribing to %s...", char)
         try:
-            client = await establish_connection(
-                BleakClientWithServiceCache,
-                self.device,
-                self.address,
-                disconnected_callback=self._client_disconnected,
-            )
-            _LOGGER.debug("Client connected: %s", client.is_connected)
+            await client.start_notify(char, self._notification_handler)
+        except Exception as err:
+            if "already notifying" not in str(err):
+                raise
 
-            # Reset per-connection parse state
-            self._last_index_seen = None
-            self._pending_slot = {}
+    def _dump_due(self) -> bool:
+        now = monotonic()
+        if self._last_full_fetch is not None and now - self._last_full_fetch <= self.full_refresh_interval:
+            return False
+        # Throttle retries after a failed dump
+        return self._last_dump_attempt is None or now - self._last_dump_attempt > 60
+
+    def _maybe_start_dump(self) -> None:
+        """Start the favorites/schedules dump in the background if it is due."""
+        if self._dump_task and not self._dump_task.done():
+            return
+        if not self._dump_due():
+            _LOGGER.debug("Skipping favorites/schedules fetch (not due)")
+            return
+        self._last_dump_attempt = monotonic()
+        self._dump_task = asyncio.get_running_loop().create_task(self._run_dump())
+
+    async def _run_dump(self) -> None:
+        """Fetch favorites and schedules. Failures are non-fatal."""
+        try:
+            async with self._send_lock:
+                async with self._active_operation() as client:
+                    _LOGGER.debug("Fetching favorites and schedules")
+                    # Updated in-place (never cleared) so toggles can read the cache.
+                    await self._fetch_favorites(client)
+                    await self._fetch_schedules(client)
+                    self._last_full_fetch = monotonic()
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Background dump failed (non-fatal): %r", err)
+        finally:
             self._pgb_fetch = None
             self._egb_fetch = None
-            self._pending_pgb_slots.clear()
-            self._pending_egb_slots.clear()
-
-            # Start notifications
-            if client.is_connected:
-                try:
-                    # We subscribe to the CONFIG channel FIRST to ensure we don't miss the dump
-                    _LOGGER.debug("Subscribing to config channel %s...", CHAR_LIST)
-                    await client.start_notify(CHAR_LIST, self._notification_handler)
-                    
-                    _LOGGER.debug("Subscribing to feedback channel %s...", CHAR_FEEDBACK)
-                    await client.start_notify(CHAR_FEEDBACK, self._notification_handler)
-                    
-                    self._is_notifying = True
-
-                    # GF returns the active favorite index. Then PGB01-PGB06
-                    # fetches each slot's config+name. Both confirmed via btsnoop.
-                    _LOGGER.debug("Requesting active favorite index via 'GF'")
-                    self._pending_gf = True
-                    await client.write_gatt_char(
-                        CHAR_TX, bytearray(b"GF"), response=False
-                    )
-
-                    # Sync clock on every connection
-                    now = datetime.now()
-                    clock_cmd = f"ST{now.strftime('%Y%m%d%H%M%S')}U"
-                    _LOGGER.debug("Syncing clock: %s", clock_cmd)
-                    await client.write_gatt_char(
-                        CHAR_TX, bytearray(clock_cmd, "utf-8"), response=False
-                    )
-
-                    fetch_age = monotonic() - self._last_full_fetch if self._last_full_fetch else None
-                    if fetch_age is None or fetch_age > self.full_refresh_interval:
-                        _LOGGER.debug("Fetching favorites and schedules (age=%s)", fetch_age)
-                        # Update in-place — don't clear, so toggle_favorite can still read
-                        # existing cache while the fresh PGB/EGB responses arrive.
-
-                        await self._fetch_favorites(client)
-                        await self._fetch_schedules(client)
-
-                        self._last_full_fetch = monotonic()
-                    else:
-                        _LOGGER.debug("Skipping favorites/schedules fetch (age=%.0fs)", fetch_age)
-                except Exception as e:
-                    if "already notifying" not in str(e):
-                        _LOGGER.warning("Notification error: %r", e)
-
-        except Exception as e:
-            _LOGGER.warning("Connect error: %r", e)
-            client = None
-
-        async with self._connection_cv:
-            self._connecting = False
-            self._client = client
-            self._connection_cv.notify_all()
+            if self._dump_task is asyncio.current_task():
+                self._dump_task = None
 
     def _schedule_disconnect(self) -> None:
         """Schedule a disconnection after a cooldown period."""
         if self._disconnect_timer:
             self._disconnect_timer.cancel()
 
-        self._disconnect_timer = asyncio.get_event_loop().call_later(
-            10, lambda: asyncio.create_task(self._client_disconnect())
+        self._disconnect_timer = asyncio.get_running_loop().call_later(
+            10, self._start_disconnect
         )
         _LOGGER.debug("Scheduled disconnect in 10 seconds")
 
-    async def _client_disconnect(self) -> None:
-        """Disconnect from the device."""
+    def _start_disconnect(self) -> None:
+        self._disconnect_timer = None
+        self._disconnect_task = asyncio.get_running_loop().create_task(
+            self._client_disconnect()
+        )
+
+    async def _client_disconnect(self, force: bool = False) -> None:
+        """Disconnect from the device (serialized against connect)."""
         if self._disconnect_timer:
             self._disconnect_timer.cancel()
             self._disconnect_timer = None
 
-        if self._client and self._active_operations == 0:
-            _LOGGER.debug(
-                "self._client = %s and self._active_operations = %d, attempting to disconnect",
-                self._client,
-                self._active_operations,
-            )
-            try:
-                await self._client.disconnect()
-            except Exception as e:  # noqa: BLE001
-                _LOGGER.warning("Exception during _client_disconnect -- %r", e)
-        else:
-            _LOGGER.debug(
-                "self._client = %s and self._active_operations = %d, cannot currently disconnect",
-                self._client,
-                self._active_operations,
-            )
+        async with self._connection_lock:
+            if self._client and (force or self._active_operations == 0):
+                _LOGGER.debug("Disconnecting (active operations=%d)", self._active_operations)
+                client = self._client
+                try:
+                    await client.disconnect()
+                except Exception as e:  # noqa: BLE001
+                    _LOGGER.warning("Exception during _client_disconnect -- %r", e)
+                if self._client is client:
+                    self._client = None
+                    self._is_notifying = False
+            else:
+                _LOGGER.debug(
+                    "Not disconnecting (client=%s, active operations=%d)",
+                    self._client,
+                    self._active_operations,
+                )
+
+    async def async_shutdown(self) -> None:
+        """Cancel timers/tasks and close the connection (used on unload)."""
+        if self._disconnect_timer:
+            self._disconnect_timer.cancel()
+            self._disconnect_timer = None
+        self._cancel_dump()
+        task = self._disconnect_task
+        self._disconnect_task = None
+        if task and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+        try:
+            await asyncio.wait_for(self._client_disconnect(force=True), timeout=10)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Error during shutdown disconnect: %r", err)
+
+    async def _drop_client(self) -> None:
+        """Force-disconnect a client that failed a write so the next attempt reconnects."""
+        await self._client_disconnect(force=True)
+
+    async def _with_client(self, op):
+        """Run ``op(client)`` under the send lock, retrying once on write failure.
+
+        Connect failures propagate immediately (establish_connection already retries).
+        """
+        async with self._send_lock:
+            for attempt in (1, 2):
+                connected = False
+                try:
+                    async with self._active_operation() as client:
+                        connected = True
+                        result = await op(client)
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as err:
+                    if not connected or attempt == 2:
+                        raise
+                    _LOGGER.warning("Write failed (%r); reconnecting and retrying once", err)
+                    await self._drop_client()
+        self._maybe_start_dump()
+        return result
 
     async def _send_commands(
         self,
@@ -332,34 +416,32 @@ class PyHatchBabyRestAsync:
         :param pgb_slot: Favorite slot index expected in the PGB response (enqueued inside lock).
         :param egb_slot: Schedule slot index expected in the EGB response (enqueued inside lock).
         """
-        async with self._send_lock:
-            if log_timing := _LOGGER.isEnabledFor(logging.DEBUG):
-                start = monotonic()
-                _LOGGER.debug("Started batch _send_commands at %s", datetime.now().isoformat())
+        if log_timing := _LOGGER.isEnabledFor(logging.DEBUG):
+            start = monotonic()
+            _LOGGER.debug("Started batch _send_commands at %s", datetime.now().isoformat())
 
-            async with self._active_operation() as client:
-                # Enqueue response slots AFTER connecting — connect resets the deques on reconnect.
-                if pgb_slot is not None:
-                    self._pending_pgb_slots.append(pgb_slot)
-                if egb_slot is not None:
-                    self._pending_egb_slots.append(egb_slot)
+        async def _op(client: BleakClientWithServiceCache) -> None:
+            # Enqueue response slots AFTER connecting — connect resets the deques on reconnect.
+            if pgb_slot is not None:
+                self._pending_pgb_slots.append(pgb_slot)
+            if egb_slot is not None:
+                self._pending_egb_slots.append(egb_slot)
 
-                if client and client.is_connected:
-                    for i, command in enumerate(commands):
-                        data = bytearray.fromhex(command) if raw else bytearray(command, "utf-8")
-                        _LOGGER.debug("Sending command '%s' (Hex: %s)", command, data.hex())
-                        await client.write_gatt_char(char_specifier=CHAR_TX, data=data, response=response)
-                        if i < len(commands) - 1 and spacing_delay > 0:
-                            await asyncio.sleep(spacing_delay)
-                else:
-                    _LOGGER.warning("Could not send commands: Not connected to device")
+            for i, command in enumerate(commands):
+                data = bytearray.fromhex(command) if raw else bytearray(command, "utf-8")
+                _LOGGER.debug("Sending command '%s' (Hex: %s)", command, data.hex())
+                await client.write_gatt_char(char_specifier=CHAR_TX, data=data, response=response)
+                if i < len(commands) - 1 and spacing_delay > 0:
+                    await asyncio.sleep(spacing_delay)
 
-            if log_timing:
-                _LOGGER.debug(
-                    "Finished batch _send_commands at %s (total of %.3f seconds)",
-                    datetime.now().isoformat(),
-                    monotonic() - start,  # pyright: ignore[reportPossiblyUnboundVariable]
-                )
+        await self._with_client(_op)
+
+        if log_timing:
+            _LOGGER.debug(
+                "Finished batch _send_commands at %s (total of %.3f seconds)",
+                datetime.now().isoformat(),
+                monotonic() - start,  # pyright: ignore[reportPossiblyUnboundVariable]
+            )
 
     async def _send_command(self, command: str, raw: bool = False, response: bool = True):
         """Send a single command to the device."""
@@ -526,19 +608,23 @@ class PyHatchBabyRestAsync:
                 name = name_bytes.decode("utf-8", errors="ignore").strip()
                 if name:
                     if self._egb_fetch is not None:
-                        slot_dict = self.schedules.setdefault(self._egb_fetch.slot, {})
-                        if slot_dict.get("name") != name:
-                            _LOGGER.debug("Schedule name '%s' (slot %d)", name, self._egb_fetch.slot)
-                            slot_dict["name"] = name
-                            changed = True
+                        target, slot, kind = self.schedules, self._egb_fetch.slot, "Schedule"
+                    elif self._pgb_fetch is not None:
+                        target, slot, kind = self.favorites, self._pgb_fetch.slot, "Favorite"
                     elif self._last_index_seen is None:
+                        target, slot, kind = None, None, "Pending"
+                    else:
+                        # GF index refers to a favorite slot
+                        target, slot, kind = self.favorites, self._last_index_seen, "Favorite"
+
+                    if target is None:
                         if self._pending_slot.get("name") != name:
                             _LOGGER.debug("Buffering name '%s' (index not yet known)", name)
                             self._pending_slot["name"] = name
                     else:
-                        slot_dict = self.schedules.setdefault(self._last_index_seen, {})
+                        slot_dict = target.setdefault(slot, {})
                         if slot_dict.get("name") != name:
-                            _LOGGER.debug("Captured name '%s' (index %d)", name, self._last_index_seen)
+                            _LOGGER.debug("%s name '%s' (slot %d)", kind, name, slot)
                             slot_dict["name"] = name
                             changed = True
 
@@ -658,30 +744,28 @@ class PyHatchBabyRestAsync:
             _LOGGER.warning("Failed to parse device data: %r", e)
 
     async def refresh_data(self):
-        """Refresh data from Hatch Rest device."""
-        async with self._send_lock:
-            if log_timing := _LOGGER.isEnabledFor(logging.DEBUG):
-                start = monotonic()
-                _LOGGER.debug("Started refresh_data at %s", datetime.now().isoformat())
+        """Refresh data from Hatch Rest device. Raises on connect/write failure."""
 
-            async with self._active_operation() as client:
-                if client and client.is_connected:
-                    await client.write_gatt_char(CHAR_TX, bytearray(b"GI"), response=True)
-                    await asyncio.sleep(0.1)
-                    await client.write_gatt_char(CHAR_TX, bytearray(b"GD"), response=True)
-                    await asyncio.sleep(0.1)
-                    raw_char_read = await client.read_gatt_char(CHAR_FEEDBACK)
-                    _LOGGER.debug("Raw char read from refresh_data: %s", raw_char_read)
-                    self._parse_data(raw_char_read)
-                else:
-                    _LOGGER.warning("Could not refresh data: Not connected to device")
+        async def _op(client: BleakClientWithServiceCache) -> None:
+            await client.write_gatt_char(CHAR_TX, bytearray(b"GI"), response=True)
+            await asyncio.sleep(0.1)
+            await client.write_gatt_char(CHAR_TX, bytearray(b"GD"), response=True)
+            await asyncio.sleep(0.1)
+            raw_char_read = await client.read_gatt_char(CHAR_FEEDBACK)
+            _LOGGER.debug("Raw char read from refresh_data: %s", raw_char_read)
+            self._parse_data(raw_char_read)
 
-        if log_timing:
-            _LOGGER.debug(
-                "Finished refresh_data at %s (total of %.3f seconds)",
-                datetime.now().isoformat(),
-                monotonic() - start,  # pyright: ignore[reportPossiblyUnboundVariable]
-            )
+        await self._with_client(_op)
+
+    async def _send_optimistic(self, snapshot: dict, command: str, **kwargs):
+        """Send a command; on failure restore ``snapshot`` attributes and notify."""
+        try:
+            return await self._send_command(command, **kwargs)
+        except Exception:
+            for attr, value in snapshot.items():
+                setattr(self, attr, value)
+            self._notify_callbacks()
+            raise
 
     async def select_favorite(self, index: int):
         """Select a favorite by index (confirmed via btsnoop: SP activates, PSB only edits)."""
@@ -731,9 +815,10 @@ class PyHatchBabyRestAsync:
         """Set a timer for the specified number of seconds."""
         command = f"SD{seconds:04X}"
         _LOGGER.debug("API command: set_timer %s (%d sec)", command, seconds)
+        snapshot = {"timer_total": self.timer_total, "_timer_expires_at": self._timer_expires_at}
         self.timer_total = seconds // 60
         self._timer_expires_at = monotonic() + seconds
-        await self._send_command(command)
+        await self._send_optimistic(snapshot, command)
 
     async def get_timer_remaining(self) -> None:
         """Get the remaining time on the current timer."""
@@ -775,29 +860,33 @@ class PyHatchBabyRestAsync:
         """Power on the Hatch Rest device."""
         command = f"SI{1:02x}"
         _LOGGER.debug("API command: turn_power_on")
+        snapshot = {"power": self.power}
         self.power = True
-        await self._send_command(command, response=True)
+        await self._send_optimistic(snapshot, command, response=True)
 
     async def turn_power_off(self):
         """Power off the Hatch Rest device."""
         command = f"SI{0:02x}"
         _LOGGER.debug("API command: turn_power_off")
+        snapshot = {"power": self.power}
         self.power = False
-        await self._send_command(command, response=True)
+        await self._send_optimistic(snapshot, command, response=True)
 
     async def set_sound(self, sound: int):
         """Set the sound of the Hatch Rest device."""
         command = f"SN{sound:02x}"
         _LOGGER.debug("API command: set_sound to %s", command)
+        snapshot = {"sound": self.sound}
         self.sound = PyHatchBabyRestSound(sound)
-        return await self._send_command(command, response=True)
+        return await self._send_optimistic(snapshot, command, response=True)
 
     async def set_volume(self, volume: int):
         """Set the volume of the Hatch Rest device."""
         command = f"SV{volume:02x}"
         _LOGGER.debug("API command: set_volume to %s", command)
+        snapshot = {"volume": self.volume}
         self.volume = volume
-        return await self._send_command(command, response=True)
+        return await self._send_optimistic(snapshot, command, response=True)
 
     async def set_color(self, red: int, green: int, blue: int):
         """Set the color of the Hatch Rest device."""
@@ -813,6 +902,7 @@ class PyHatchBabyRestAsync:
         color: tuple[int, int, int] | None = None,
     ):
         """Set the light state (color and brightness) in one command."""
+        snapshot = {"brightness": self.brightness, "color": self.color}
         if brightness is not None:
             self.brightness = brightness
         if color is not None:
@@ -821,7 +911,7 @@ class PyHatchBabyRestAsync:
         if self.color is not None and self.brightness is not None:
             command = f"SC{self.color[0]:02x}{self.color[1]:02x}{self.color[2]:02x}{self.brightness:02x}"
             _LOGGER.debug("API command: set_light_state to %s", command)
-            return await self._send_command(command, response=True)
+            return await self._send_optimistic(snapshot, command, response=True)
         return None
 
     @property

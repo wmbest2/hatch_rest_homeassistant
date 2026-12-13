@@ -55,10 +55,9 @@ async def async_setup_entry(
     entry.runtime_data = coordinator
 
     # Register a callback to remove the coordinator listener on unload
-    entry.async_on_unload(
-        lambda: hatch_rest_device.remove_callback(coordinator._handle_api_update)
-    )
-    entry.async_on_unload(coordinator._cancel_bluetooth_advertisements)
+    # async_shutdown cancels timers/subscriptions, removes the callback and
+    # disconnects the BLE client so reloads never leave the device held.
+    entry.async_on_unload(coordinator.async_shutdown)
     entry.async_on_unload(entry.add_update_listener(options_update_listener))
 
     # Fetch initial data so we have data when entities subscribe

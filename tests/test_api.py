@@ -1,14 +1,16 @@
 """Tests for Hatch Rest API."""
 
+import asyncio
 from datetime import datetime
 from time import monotonic
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from bleak.backends.device import BLEDevice
+from bleak.exc import BleakError
 from bleak_retry_connector import BleakConnectionError
 
-from custom_components.hatch_rest.api import PyHatchBabyRestAsync
+from custom_components.hatch_rest.api import PyHatchBabyRestAsync, _SlotFetch
 from custom_components.hatch_rest.const import CHAR_TX, PyHatchBabyRestSound
 
 
@@ -37,7 +39,11 @@ class TestPyHatchBabyRestAsync:
     def api(self, mock_ble_device: BLEDevice) -> PyHatchBabyRestAsync:
         """Create API instance."""
         api = PyHatchBabyRestAsync(mock_ble_device)
+        api._last_full_fetch = monotonic()  # keep the background dump out of these tests
         yield api
+        api._cancel_dump()
+        if api._disconnect_task:
+            api._disconnect_task.cancel()
         if api._disconnect_timer:
             api._disconnect_timer.cancel()
             api._disconnect_timer = None
@@ -61,16 +67,16 @@ class TestPyHatchBabyRestAsync:
         """Test successful client connection."""
         mock_client = MagicMock()
         mock_client.is_connected = True
+        mock_client.start_notify = AsyncMock()
+        mock_client.write_gatt_char = AsyncMock()
 
         with patch(
             "custom_components.hatch_rest.api.establish_connection",
             new_callable=AsyncMock,
             return_value=mock_client,
         ):
-            with patch.object(api, "_fetch_favorites", new_callable=AsyncMock):
-                with patch.object(api, "_fetch_schedules", new_callable=AsyncMock):
-                    await api._client_connect()
-                    assert api._client == mock_client
+            await api._client_connect()
+            assert api._client == mock_client
 
     @pytest.mark.asyncio
     async def test_client_connect_failure(self, api: PyHatchBabyRestAsync):
@@ -80,7 +86,8 @@ class TestPyHatchBabyRestAsync:
             new_callable=AsyncMock,
             side_effect=BleakConnectionError("Connection failed"),
         ):
-            await api._client_connect()
+            with pytest.raises(BleakConnectionError):
+                await api._client_connect()
             assert api._client is None
 
     @pytest.mark.asyncio
@@ -282,8 +289,8 @@ class TestPyHatchBabyRestAsync:
                 new_callable=AsyncMock,
                 return_value=mock_client,
             ):
-                with patch.object(api, "_fetch_favorites", new_callable=AsyncMock):
-                  with patch.object(api, "_fetch_schedules", new_callable=AsyncMock):
+                if True:
+                  if True:
                     # Scenario 1: Full fetch (last_full_fetch is None)
                     api._last_full_fetch = None
                     await api._client_connect()
@@ -303,3 +310,208 @@ class TestPyHatchBabyRestAsync:
     def test_active_operations_starts_at_zero(self, api: PyHatchBabyRestAsync):
         """Test active operations counter initializes to zero."""
         assert api._active_operations == 0
+
+
+def _mock_client() -> MagicMock:
+    client = MagicMock()
+    client.is_connected = True
+    client.start_notify = AsyncMock()
+    client.write_gatt_char = AsyncMock()
+    client.read_gatt_char = AsyncMock(return_value=bytearray(20))
+    client.disconnect = AsyncMock()
+    return client
+
+
+class TestConnectionReliability:
+    """Reliability tests for connect / retry / cleanup paths."""
+
+    @pytest.fixture
+    def api(self, mock_ble_device: BLEDevice):
+        api = PyHatchBabyRestAsync(mock_ble_device)
+        api._last_full_fetch = monotonic()  # no background dump unless a test wants it
+        yield api
+        api._cancel_dump()
+        if api._disconnect_timer:
+            api._disconnect_timer.cancel()
+
+    async def test_connect_failure_raises_and_does_not_leak(self, api):
+        with patch(
+            "custom_components.hatch_rest.api.establish_connection",
+            new_callable=AsyncMock,
+            side_effect=BleakConnectionError("nope"),
+        ):
+            with pytest.raises(BleakConnectionError):
+                await api._send_command("SI01")
+        assert api._client is None
+        assert api._active_operations == 0
+
+    async def test_refresh_data_raises_on_connect_failure(self, api):
+        with patch(
+            "custom_components.hatch_rest.api.establish_connection",
+            new_callable=AsyncMock,
+            side_effect=BleakConnectionError("nope"),
+        ):
+            with pytest.raises(BleakConnectionError):
+                await api.refresh_data()
+
+    async def test_setup_failure_after_connect_disconnects_client(self, api):
+        client = _mock_client()
+        client.start_notify = AsyncMock(side_effect=RuntimeError("notify failed"))
+        with patch(
+            "custom_components.hatch_rest.api.establish_connection",
+            new_callable=AsyncMock,
+            return_value=client,
+        ):
+            with pytest.raises(RuntimeError):
+                await api._client_connect()
+        client.disconnect.assert_awaited_once()
+        assert api._client is None
+
+    async def test_cancel_mid_connect_does_not_wedge_or_leak(self, api):
+        started = asyncio.Event()
+
+        async def hang(*args, **kwargs):
+            started.set()
+            await asyncio.sleep(3600)
+
+        with patch(
+            "custom_components.hatch_rest.api.establish_connection", side_effect=hang
+        ):
+            task = asyncio.create_task(api._send_command("SI01"))
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert api._active_operations == 0
+        assert not api._connection_lock.locked()
+
+        # A later connect works
+        client = _mock_client()
+        with patch(
+            "custom_components.hatch_rest.api.establish_connection",
+            new_callable=AsyncMock,
+            return_value=client,
+        ):
+            await asyncio.wait_for(api._send_command("SI01"), timeout=2)
+        assert api._client is client
+
+    async def test_waiter_after_failed_connect_fails_instead_of_succeeding(self, api):
+        gate = asyncio.Event()
+
+        async def failing(*args, **kwargs):
+            await gate.wait()
+            raise BleakConnectionError("nope")
+
+        with patch(
+            "custom_components.hatch_rest.api.establish_connection", side_effect=failing
+        ):
+            first = asyncio.create_task(api._client_connect())
+            await asyncio.sleep(0)
+            second = asyncio.create_task(api._client_connect())
+            await asyncio.sleep(0)
+            gate.set()
+            results = await asyncio.gather(first, second, return_exceptions=True)
+        assert all(isinstance(r, BleakConnectionError) for r in results)
+        assert api._client is None
+
+    async def test_write_failure_retries_once_with_reconnect(self, api):
+        bad = _mock_client()
+        good = _mock_client()
+        calls = {"n": 0}
+
+        async def write(*args, **kwargs):
+            if kwargs.get("data") == bytearray(b"SI01"):
+                calls["n"] += 1
+                raise BleakError("gatt write failed")
+
+        bad.write_gatt_char = AsyncMock(side_effect=write)
+        with patch(
+            "custom_components.hatch_rest.api.establish_connection",
+            new_callable=AsyncMock,
+            side_effect=[bad, good],
+        ) as est:
+            await api._send_command("SI01")
+        assert est.await_count == 2
+        bad.disconnect.assert_awaited()
+        good.write_gatt_char.assert_any_call(
+            char_specifier=CHAR_TX, data=bytearray(b"SI01"), response=True
+        )
+        assert "ble_device_callback" in est.await_args.kwargs
+        assert api._active_operations == 0
+
+    async def test_write_failure_twice_raises_and_rolls_back(self, api):
+        api.power = False
+        callback = MagicMock()
+        api.register_callback(callback)
+        clients = [_mock_client(), _mock_client()]
+        for c in clients:
+            c.write_gatt_char = AsyncMock(
+                side_effect=lambda *a, **k: (_ for _ in ()).throw(BleakError("boom"))
+                if k.get("data") == bytearray(b"SI01")
+                else None
+            )
+        with patch(
+            "custom_components.hatch_rest.api.establish_connection",
+            new_callable=AsyncMock,
+            side_effect=clients,
+        ):
+            with pytest.raises(BleakError):
+                await api.turn_power_on()
+        assert api.power is False
+        callback.assert_called()
+        assert api._active_operations == 0
+
+    async def test_shutdown_disconnects_and_cancels_timers(self, api):
+        client = _mock_client()
+        api._client = client
+        api._schedule_disconnect()
+        assert api._disconnect_timer is not None
+        await api.async_shutdown()
+        client.disconnect.assert_awaited_once()
+        assert api._disconnect_timer is None
+        assert api._client is None
+
+    async def test_dump_runs_in_background_after_command(self, api):
+        api._last_full_fetch = None
+        client = _mock_client()
+        with patch(
+            "custom_components.hatch_rest.api.establish_connection",
+            new_callable=AsyncMock,
+            return_value=client,
+        ), patch.object(api, "_fetch_favorites", new_callable=AsyncMock) as fav, patch.object(
+            api, "_fetch_schedules", new_callable=AsyncMock
+        ) as sched:
+            await api._send_command("SI01")
+            # Command was sent before the dump ran
+            assert fav.await_count == 0
+            await api._dump_task
+        fav.assert_awaited_once()
+        sched.assert_awaited_once()
+        assert api._last_full_fetch is not None
+
+    async def test_dump_failure_is_non_fatal(self, api):
+        api._last_full_fetch = None
+        client = _mock_client()
+        with patch(
+            "custom_components.hatch_rest.api.establish_connection",
+            new_callable=AsyncMock,
+            return_value=client,
+        ), patch.object(
+            api, "_fetch_favorites", new_callable=AsyncMock, side_effect=BleakError("x")
+        ):
+            await api._send_command("SI01")
+            await api._dump_task
+        assert api._last_full_fetch is None
+        assert api._active_operations == 0
+
+    def test_favorite_name_routed_to_favorites_not_schedules(self, api):
+        api._pgb_fetch = _SlotFetch(3)
+        api._parse_config_data(bytearray(b"\x07\x00Bedtime"))
+        assert api.favorites[3]["name"] == "Bedtime"
+        assert 3 not in api.schedules
+
+    def test_schedule_name_routed_to_schedules(self, api):
+        api._egb_fetch = _SlotFetch(4)
+        api._parse_config_data(bytearray(b"\x07\x00Weekday"))
+        assert api.schedules[4]["name"] == "Weekday"
+        assert 4 not in api.favorites
